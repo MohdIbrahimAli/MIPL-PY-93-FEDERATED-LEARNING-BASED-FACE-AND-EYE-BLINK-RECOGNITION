@@ -14,6 +14,7 @@ import dlib
 import os
 import socket
 import pickle
+from federated_model import FaceBlinkModel, serialize_weights, deserialize_weights
 
 # Global variables for client-specific data
 client_id = None
@@ -27,6 +28,8 @@ eye_cam = None
 counter = 0
 total = 0
 success = False
+fl_model = None  # Federated Learning Model
+model_trained = False  # Track if model has been trained locally
 
 def initialize_client():
     """Initialize client with client ID and camera ID"""
@@ -73,28 +76,39 @@ def get_client_data_dir():
     return client_dir
 
 def loadModel():
-    """Load client-specific model"""
-    global names, encodings, faceCascade, eyeblinks, client_id
+    """Load client-specific model and initialize federated learning model"""
+    global names, encodings, faceCascade, eyeblinks, client_id, fl_model, model_trained
     
     client_dir = get_client_data_dir()
     
     if os.path.exists(f"{client_dir}/encoding.npy"):
-        encodings = np.load(f"{client_dir}/encoding.npy")
-        names = np.load(f"{client_dir}/names.npy")        
+        encodings = np.load(f"{client_dir}/encoding.npy").tolist()
+        names = np.load(f"{client_dir}/names.npy").tolist()        
     else:
-        encodings = np.array([])
-        names = np.array([])        
+        encodings = []
+        names = []        
     
     if os.path.exists(f"{client_dir}/blinks.npy"):
-        eyeblinks = np.load(f"{client_dir}/blinks.npy")
+        eyeblinks = np.load(f"{client_dir}/blinks.npy").tolist()
     else:
-        eyeblinks = np.array([])
+        eyeblinks = []
     
     cascPath = "model/haarcascade_frontalface_default.xml"
     faceCascade = cv2.CascadeClassifier(cascPath)
     
+    # Initialize Federated Learning Model (max 10 classes per client)
+    fl_model = FaceBlinkModel(num_classes=10, learning_rate=0.001)
+    
+    # Load pre-trained model weights if they exist
+    weights_path = f"{client_dir}/fl_model_weights.npy"
+    if os.path.exists(weights_path):
+        fl_model.load_weights(weights_path)
+        model_trained = True
+        print(f"Client {client_id} - Loaded pre-trained FL model")
+    
     print(f"Client {client_id} - Loaded eyeblinks: {eyeblinks}")
     print(f"Client {client_id} - Loaded names: {names}")
+    print(f"Client {client_id} - FL Model initialized with {len(names)} registered users")
 
 def saveFace():
     """Save face data for client"""
@@ -105,6 +119,39 @@ def saveFace():
     names_array = np.asarray(names)
     np.save(f"{client_dir}/encoding", encodings_array)
     np.save(f"{client_dir}/names", names_array)
+
+def train_local_model():
+    """Train federated learning model locally on client data"""
+    global fl_model, encodings, names, model_trained, client_id
+    
+    if len(encodings) < 2:
+        print(f"[Client {client_id}] Insufficient data for training (need at least 2 faces)")
+        return False
+    
+    try:
+        # Prepare training data: convert face encodings and names to one-hot labels
+        X_train = np.array(encodings)
+        
+        # Create one-hot encoded labels
+        unique_names = list(set(names))
+        name_to_idx = {name: idx for idx, name in enumerate(unique_names)}
+        y_train = np.array([name_to_idx[name] for name in names])
+        y_train_onehot = np.eye(len(unique_names))[y_train]
+        
+        # Train the model
+        print(f"[Client {client_id}] Training local model with {len(encodings)} faces from {len(unique_names)} users...")
+        history = fl_model.train_local(encodings, y_train_onehot, epochs=10, batch_size=max(2, len(encodings)//2))
+        
+        # Save model weights locally
+        client_dir = get_client_data_dir()
+        fl_model.save_weights(f"{client_dir}/fl_model_weights.npy")
+        
+        model_trained = True
+        print(f"[Client {client_id}] Local model training completed!")
+        return True
+    except Exception as e:
+        print(f"[Client {client_id}] Error during local training: {str(e)}")
+        return False
 
 def faceDetection():
     """Face detection and registration for client"""
@@ -155,16 +202,11 @@ def faceDetection():
                         if user in names:
                             text.insert(END, f"Error: User '{user}' is already registered in this client!\n")
                             text.update_idletasks()
+                            break
                         else:
                             encoding = encoding[0]
-                            if len(encodings) == 0:
-                                encodings.append(encoding)
-                                names.append(user)
-                            else:
-                                encodings = encodings.tolist()
-                                names = names.tolist()
-                                encodings.append(encoding)
-                                names.append(user)
+                            encodings.append(encoding)
+                            names.append(user)
                             
                             saveFace()
                             done = True
@@ -174,6 +216,7 @@ def faceDetection():
                     else:
                         text.insert(END, "Error: Face not detected, please retry!\n")
                         text.update_idletasks()
+                        break
                 except Exception as e:
                     text.insert(END, f"Error: {str(e)}\n")
                     text.update_idletasks()
@@ -199,14 +242,8 @@ def saveBlink(total, user):
     
     client_dir = get_client_data_dir()
     
-    if len(eyeblinks) == 0:
-        eyeblinks = np.array([[user, total]])
-    else:
-        eyeblinks_list = eyeblinks.tolist() if isinstance(eyeblinks, np.ndarray) else eyeblinks
-        eyeblinks_list.append([user, total])
-        eyeblinks = np.asarray(eyeblinks_list)
-    
-    np.save(f"{client_dir}/blinks", eyeblinks)
+    eyeblinks.append([user, total])
+    np.save(f"{client_dir}/blinks", np.asarray(eyeblinks))
 
 def eyeBlink():
     """Eye blink detection and registration for client"""
@@ -265,32 +302,86 @@ def eyeBlink():
     cv2.destroyAllWindows()
 
 def updateModel():
-    """Update server with client's local model"""
+    """
+    Federated Learning Update: 
+    1. Train model locally
+    2. Send model weights to server
+    3. Receive aggregated global model
+    4. Update local model with global weights
+    """
     text.delete('1.0', END)
-    global names, encodings, eyeblinks, client_id
+    global names, encodings, eyeblinks, client_id, fl_model, model_trained
+    
+    text.insert(END, f"[Client {client_id}] Starting Federated Learning Update...\n")
+    text.update_idletasks()
+    
+    # Step 1: Train local model
+    text.insert(END, f"[Client {client_id}] Step 1: Training local model...\n")
+    text.update_idletasks()
+    
+    if not train_local_model():
+        text.insert(END, f"[Client {client_id}] Error: Local training failed!\n")
+        text.update_idletasks()
+        return
+    
+    text.insert(END, f"[Client {client_id}] ✓ Local training completed\n\n")
+    text.update_idletasks()
+    
+    # Step 2: Send model weights to server
+    text.insert(END, f"[Client {client_id}] Step 2: Sending model weights to server...\n")
+    text.update_idletasks()
     
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         s.connect(('localhost', 2222))
         
-        # Send client ID first
+        # Send client ID
         s.sendall(client_id.encode('utf-8'))
         
-        # Send model data
-        data = []
-        data.append(encodings)
-        data.append(names)
-        data.append(eyeblinks)
-        data = pickle.dumps(data)
-        s.sendall(data)
+        # Get model weights
+        weights = fl_model.get_weights()
+        data_size = len(encodings)  # For weighted averaging
         
-        # Receive response
-        response = s.recv(100)
-        response = response.decode()
-        text.insert(END, f"[Client {client_id}] Server Response: {response}\n\n")
+        # Prepare data: [weights, data_size, client_id]
+        send_data = {
+            'weights': weights,
+            'data_size': data_size,
+            'names': names,
+            'eyeblinks': eyeblinks
+        }
+        
+        serialized_data = pickle.dumps(send_data)
+        s.sendall(serialized_data)
+        
+        text.insert(END, f"[Client {client_id}] ✓ Weights sent to server\n\n")
+        text.update_idletasks()
+        
+        # Step 3: Receive aggregated global model
+        text.insert(END, f"[Client {client_id}] Step 3: Receiving global aggregated model...\n")
+        text.update_idletasks()
+        
+        # Receive aggregated weights
+        global_weights_data = s.recv(5000000)
+        global_weights = pickle.loads(global_weights_data)
+        
+        # Load global model weights
+        fl_model.set_weights(global_weights)
+        
+        # Save global model locally
+        client_dir = get_client_data_dir()
+        fl_model.save_weights(f"{client_dir}/fl_model_global.npy")
+        
+        text.insert(END, f"[Client {client_id}] ✓ Global model loaded\n\n")
+        text.insert(END, f"[Client {client_id}] ==========================================\n")
+        text.insert(END, f"[Client {client_id}] FEDERATED LEARNING ROUND COMPLETED!\n")
+        text.insert(END, f"[Client {client_id}] ==========================================\n")
+        text.insert(END, f"[Client {client_id}] Local data size: {data_size} faces\n")
+        text.insert(END, f"[Client {client_id}] Model aggregated with other clients\n")
+        text.insert(END, f"[Client {client_id}] Updated model ready for authentication\n")
+        
         s.close()
     except Exception as e:
-        text.insert(END, f"[Client {client_id}] Error connecting to server: {str(e)}\n\n")
+        text.insert(END, f"[Client {client_id}] Error: {str(e)}\n")
     
     text.update_idletasks()
 
@@ -355,10 +446,23 @@ def blinkAuth():
     cv2.destroyAllWindows()
 
 def authentication():
-    """Face authentication for client"""
-    global names, encodings, faceCascade, eyeblinks, user, client_id, camera_id
+    """
+    Face authentication using trained FL model (if available) 
+    Falls back to Euclidean distance if model not trained
+    """
+    global names, encodings, faceCascade, eyeblinks, user, client_id, camera_id, fl_model, model_trained
     
     text.delete('1.0', END)
+    
+    if not model_trained:
+        text.insert(END, f"[Client {client_id}] ⚠ WARNING: No trained model available\n")
+        text.insert(END, f"[Client {client_id}] Using fallback Euclidean distance method\n")
+        text.insert(END, f"[Client {client_id}] Please hit 'Federated Update Model to Server' first\n\n")
+        text.update_idletasks()
+    else:
+        text.insert(END, f"[Client {client_id}] Using trained Federated Learning model for authentication\n\n")
+        text.update_idletasks()
+    
     done = False
     cap = cv2.VideoCapture(camera_id)
     
@@ -387,22 +491,45 @@ def authentication():
                     face_locations = face_recognition.face_locations(rgb_small_frame)
                     face_encodings = face_recognition.face_encodings(rgb_small_frame, face_locations)
                     
+                    authenticated = False
+                    
                     for face_encoding in face_encodings:
-                        matches = face_recognition.compare_faces(encodings, face_encoding)
-                        face_distance = face_recognition.face_distance(encodings, face_encoding)
-                        best_match_index = np.argmin(face_distance)
-                        print(f"[Client {client_id}] Best match index: {best_match_index}")
+                        if model_trained and len(names) > 0:
+                            # Use trained FL model for prediction
+                            predictions = fl_model.predict(face_encoding)
+                            best_match_idx = np.argmax(predictions)
+                            confidence = predictions[best_match_idx]
+                            
+                            if confidence > 0.5 and best_match_idx < len(names):
+                                name = names[best_match_idx]
+                                user = name
+                                text.insert(END, f"[Client {client_id}] ✓ Face Recognized As: {name}\n")
+                                text.insert(END, f"[Client {client_id}] Confidence: {confidence:.2%}\n")
+                                text.insert(END, f"[Client {client_id}] Method: Trained FL Model\n")
+                                text.update_idletasks()
+                                authenticated = True
+                                done = True
+                                break
                         
-                        if best_match_index < len(matches) and matches[best_match_index]:
-                            name = names[best_match_index]
-                            user = name
-                            text.insert(END, f"[Client {client_id}] Face Recognized As: {name}\n")
-                            text.update_idletasks()
-                            done = True
-                            break
+                        if not authenticated and len(encodings) > 0:
+                            # Fallback: Euclidean distance method
+                            matches = face_recognition.compare_faces(encodings, face_encoding)
+                            face_distance = face_recognition.face_distance(encodings, face_encoding)
+                            best_match_index = np.argmin(face_distance)
+                            print(f"[Client {client_id}] Best match index: {best_match_index}")
+                            
+                            if best_match_index < len(matches) and matches[best_match_index]:
+                                name = names[best_match_index]
+                                user = name
+                                text.insert(END, f"[Client {client_id}] ✓ Face Recognized As: {name}\n")
+                                text.insert(END, f"[Client {client_id}] Distance: {face_distance[best_match_index]:.4f}\n")
+                                text.insert(END, f"[Client {client_id}] Method: Euclidean Distance (Fallback)\n")
+                                text.update_idletasks()
+                                done = True
+                                break
                     
                     if not done:
-                        text.insert(END, f"[Client {client_id}] Face not recognized\n")
+                        text.insert(END, f"[Client {client_id}] ✗ Face not recognized\n")
                         text.update_idletasks()
                     
                     if done:
