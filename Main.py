@@ -155,6 +155,7 @@ def faceDetection():
                         if user in names:
                             text.insert(END, f"Error: User '{user}' is already registered in this client!\n")
                             text.update_idletasks()
+                            break
                         else:
                             encoding = encoding[0]
                             if len(encodings) == 0:
@@ -177,6 +178,7 @@ def faceDetection():
                 except Exception as e:
                     text.insert(END, f"Error: {str(e)}\n")
                     text.update_idletasks()
+                    break
             
             if done:
                 break
@@ -404,6 +406,7 @@ def authentication():
                     if not done:
                         text.insert(END, f"[Client {client_id}] Face not recognized\n")
                         text.update_idletasks()
+                        break
                     
                     if done:
                         break
