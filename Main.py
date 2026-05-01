@@ -34,7 +34,7 @@ def initialize_client():
     
     root = Tk()
     root.title("Client Configuration")
-    root.geometry("400x200")
+    root.geometry("400x250")
     
     Label(root, text="Enter Client ID:", font=("Arial", 12)).pack(pady=10)
     client_entry = Entry(root, font=("Arial", 12), width=30)
