@@ -13,8 +13,36 @@ import imutils
 import dlib
 import os
 import socket
+import struct
 import pickle
 from federated_model import FaceBlinkModel, serialize_weights, deserialize_weights
+
+
+def send_pickle(sock, data):
+    payload = pickle.dumps(data, protocol=pickle.HIGHEST_PROTOCOL)
+    sock.sendall(struct.pack('>Q', len(payload)))
+    sock.sendall(payload)
+
+
+def recv_pickle(sock):
+    header = recvall(sock, 8)
+    if not header:
+        return None
+    length = struct.unpack('>Q', header)[0]
+    payload = recvall(sock, length)
+    if not payload:
+        return None
+    return pickle.loads(payload)
+
+
+def recvall(sock, size):
+    data = b''
+    while len(data) < size:
+        packet = sock.recv(size - len(data))
+        if not packet:
+            return None
+        data += packet
+    return data
 
 # Global variables for client-specific data
 client_id = None
@@ -37,7 +65,7 @@ def initialize_client():
     
     root = Tk()
     root.title("Client Configuration")
-    root.geometry("400x200")
+    root.geometry("400x250")
     
     Label(root, text="Enter Client ID:", font=("Arial", 12)).pack(pady=10)
     client_entry = Entry(root, font=("Arial", 12), width=30)
@@ -124,25 +152,31 @@ def train_local_model():
     """Train federated learning model locally on client data"""
     global fl_model, encodings, names, model_trained, client_id
     
-    if len(encodings) < 2:
-        print(f"[Client {client_id}] Insufficient data for training (need at least 2 faces)")
+    if len(encodings) == 0:
+        print(f"[Client {client_id}] Insufficient data for training (need at least 1 face encoding)")
         return False
     
     try:
         # Prepare training data: convert face encodings and names to one-hot labels
         X_train = np.array(encodings)
         
-        # Create one-hot encoded labels
         unique_names = list(set(names))
         name_to_idx = {name: idx for idx, name in enumerate(unique_names)}
         y_train = np.array([name_to_idx[name] for name in names])
         y_train_onehot = np.eye(len(unique_names))[y_train]
         
-        # Train the model
-        print(f"[Client {client_id}] Training local model with {len(encodings)} faces from {len(unique_names)} users...")
-        history = fl_model.train_local(encodings, y_train_onehot, epochs=10, batch_size=max(2, len(encodings)//2))
+        batch_size = min(max(1, len(encodings) // 2), len(encodings))
+        validation_split = 0.0 if len(X_train) < 5 else 0.2
         
-        # Save model weights locally
+        print(f"[Client {client_id}] Training local model with {len(encodings)} faces from {len(unique_names)} users...")
+        history = fl_model.train_local(
+            encodings,
+            y_train_onehot,
+            epochs=10,
+            batch_size=batch_size,
+            validation_split=validation_split
+        )
+        
         client_dir = get_client_data_dir()
         fl_model.save_weights(f"{client_dir}/fl_model_weights.npy")
         
@@ -254,7 +288,12 @@ def eyeBlink():
     counter = 0
     total = 0
     detector = dlib.get_frontal_face_detector()
-    predictor = dlib.shape_predictor('model/shape_predictor_68_face_landmarks.dat')
+    predictor_path = 'model/shape_predictor_68_face_landmarks.dat'
+    if not os.path.exists(predictor_path):
+        text.insert(END, f"[Client {client_id}] Error: Missing landmark predictor file: {predictor_path}\n")
+        text.update_idletasks()
+        return
+    predictor = dlib.shape_predictor(predictor_path)
     (lStart, lEnd) = face_utils.FACIAL_LANDMARKS_IDXS["left_eye"]
     (rStart, rEnd) = face_utils.FACIAL_LANDMARKS_IDXS["right_eye"]
     cap = cv2.VideoCapture(camera_id)
@@ -335,23 +374,18 @@ def updateModel():
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         s.connect(('localhost', 2222))
         
-        # Send client ID
-        s.sendall(client_id.encode('utf-8'))
-        
-        # Get model weights
         weights = fl_model.get_weights()
         data_size = len(encodings)  # For weighted averaging
         
-        # Prepare data: [weights, data_size, client_id]
         send_data = {
-            'weights': weights,
+            'client_id': client_id,
+            'weights': serialize_weights(weights),
             'data_size': data_size,
             'names': names,
             'eyeblinks': eyeblinks
         }
         
-        serialized_data = pickle.dumps(send_data)
-        s.sendall(serialized_data)
+        send_pickle(s, send_data)
         
         text.insert(END, f"[Client {client_id}] ✓ Weights sent to server\n\n")
         text.update_idletasks()
@@ -360,14 +394,14 @@ def updateModel():
         text.insert(END, f"[Client {client_id}] Step 3: Receiving global aggregated model...\n")
         text.update_idletasks()
         
-        # Receive aggregated weights
-        global_weights_data = s.recv(5000000)
-        global_weights = pickle.loads(global_weights_data)
+        global_weights_serialized = recv_pickle(s)
+        if global_weights_serialized is None:
+            raise RuntimeError("No response from server")
+        if isinstance(global_weights_serialized, dict) and 'error' in global_weights_serialized:
+            raise RuntimeError(global_weights_serialized['error'])
+        global_weights = deserialize_weights(global_weights_serialized)
         
-        # Load global model weights
         fl_model.set_weights(global_weights)
-        
-        # Save global model locally
         client_dir = get_client_data_dir()
         fl_model.save_weights(f"{client_dir}/fl_model_global.npy")
         
@@ -395,7 +429,12 @@ def blinkAuth():
     counter = 0
     total = 0
     detector = dlib.get_frontal_face_detector()
-    predictor = dlib.shape_predictor('model/shape_predictor_68_face_landmarks.dat')
+    predictor_path = 'model/shape_predictor_68_face_landmarks.dat'
+    if not os.path.exists(predictor_path):
+        text.insert(END, f"[Client {client_id}] Error: Missing landmark predictor file: {predictor_path}\n")
+        text.update_idletasks()
+        return
+    predictor = dlib.shape_predictor(predictor_path)
     (lStart, lEnd) = face_utils.FACIAL_LANDMARKS_IDXS["left_eye"]
     (rStart, rEnd) = face_utils.FACIAL_LANDMARKS_IDXS["right_eye"]
     cap = cv2.VideoCapture(camera_id)
@@ -427,14 +466,11 @@ def blinkAuth():
                         total += 1
                         for k in range(len(eyeblinks)):
                             eb = eyeblinks[k]
-                            if eb[0] == user and eb[1] == str(total):
+                            if eb[0] == user and eb[1] == total:
                                 success = True
                                 text.insert(END, f"[Client {client_id}] Eye Blinks Pattern Authenticated as: {eb[0]}\n")
                                 text.update_idletasks()
                     counter = 0
-                
-                cv2.putText(frame, "Blinks: {}".format(total), (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
-                cv2.putText(frame, "EAR: {:.2f}".format(ear), (300, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
             
             cv2.imshow(f"[Client {client_id}] Eye Blink Authentication", frame)
             key = cv2.waitKey(1) & 0xFF
@@ -531,6 +567,7 @@ def authentication():
                     if not done:
                         text.insert(END, f"[Client {client_id}] ✗ Face not recognized\n")
                         text.update_idletasks()
+                        break
                     
                     if done:
                         break
@@ -552,7 +589,7 @@ main.geometry("1300x1200")
 
 font = ('times', 16, 'bold')
 title = Label(main, text=f'Federated Learning Based Face and Eye Blink Recognition\n[Client: {client_id} | Camera: {camera_id}]')
-title.config(bg='chocolate', fg='white')  
+title.config(bg='light salmon', fg='white')  
 title.config(font=font)           
 title.config(height=3, width=120)       
 title.place(x=0, y=5)

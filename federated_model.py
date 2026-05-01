@@ -55,7 +55,7 @@ class FaceBlinkModel:
         for i, w in enumerate(weights):
             self.model.weights[i].assign(w)
     
-    def train_local(self, encodings, labels, epochs=5, batch_size=8):
+    def train_local(self, encodings, labels, epochs=5, batch_size=8, validation_split=0.2):
         """
         Train model locally on client data
         
@@ -64,6 +64,7 @@ class FaceBlinkModel:
             labels: One-hot encoded labels for each encoding
             epochs: Number of training epochs
             batch_size: Batch size for training
+            validation_split: Fraction of data to use for validation
             
         Returns:
             Training history
@@ -78,9 +79,9 @@ class FaceBlinkModel:
         history = self.model.fit(
             X_train, y_train,
             epochs=epochs,
-            batch_size=batch_size,
+            batch_size=min(batch_size, len(X_train)),
             verbose=0,
-            validation_split=0.2
+            validation_split=validation_split if len(X_train) > 4 else 0.0
         )
         
         return history
