@@ -3,3 +3,6 @@ global/
 model/
 test.png
 client_data/
+model/
+global/
+__pycache__
