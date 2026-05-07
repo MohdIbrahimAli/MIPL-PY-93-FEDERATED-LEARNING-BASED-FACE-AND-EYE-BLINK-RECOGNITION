@@ -6,3 +6,5 @@ client_data/
 model/
 global/
 __pycache__
+__pycache__/
+
