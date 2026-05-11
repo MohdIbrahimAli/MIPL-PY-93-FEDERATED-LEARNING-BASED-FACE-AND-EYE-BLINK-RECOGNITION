@@ -1,13 +1,19 @@
 """
 Federated Learning Model for Face and Blink Recognition
 Implements trainable neural networks with FedAvg aggregation
+
+Uses Keras 2.3.1 (standalone) compatible with the installed environment.
 """
 
 import numpy as np
-import tensorflow as tf
-from tensorflow import keras
-from tensorflow.keras import layers
 import os
+
+# Use standalone Keras (2.3.1) which is installed in the venv
+# This avoids the tensorflow.keras import issue with TF 1.14
+import keras
+from keras.models import Sequential
+from keras.layers import Dense, Dropout
+from keras.optimizers import Adam
 
 
 class FaceBlinkModel:
@@ -23,23 +29,23 @@ class FaceBlinkModel:
         
     def _build_model(self):
         """Build the neural network architecture"""
-        model = keras.Sequential([
+        model = Sequential([
             # Input layer expects 128-dim face encodings
-            layers.Dense(64, activation='relu', input_dim=128),
-            layers.Dropout(0.3),
+            Dense(64, activation='relu', input_dim=128),
+            Dropout(0.3),
             
-            layers.Dense(32, activation='relu'),
-            layers.Dropout(0.3),
+            Dense(32, activation='relu'),
+            Dropout(0.3),
             
-            layers.Dense(16, activation='relu'),
-            layers.Dropout(0.2),
+            Dense(16, activation='relu'),
+            Dropout(0.2),
             
             # Output layer for classification (person identity)
-            layers.Dense(self.num_classes, activation='softmax')
+            Dense(self.num_classes, activation='softmax')
         ])
         
         model.compile(
-            optimizer=keras.optimizers.Adam(learning_rate=self.learning_rate),
+            optimizer=Adam(lr=self.learning_rate),
             loss='categorical_crossentropy',
             metrics=['accuracy']
         )
@@ -48,12 +54,11 @@ class FaceBlinkModel:
     
     def get_weights(self):
         """Extract model weights for transmission/aggregation"""
-        return [w.numpy() for w in self.model.weights]
+        return self.model.get_weights()
     
     def set_weights(self, weights):
         """Set model weights (after aggregation)"""
-        for i, w in enumerate(weights):
-            self.model.weights[i].assign(w)
+        self.model.set_weights(weights)
     
     def train_local(self, encodings, labels, epochs=5, batch_size=8, validation_split=0.2):
         """

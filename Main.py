@@ -1,10 +1,7 @@
 from tkinter import messagebox
 from tkinter import *
-from tkinter.filedialog import askopenfilename
-from tkinter import simpledialog
 import tkinter
 import numpy as np
-from tkinter import filedialog
 import cv2
 import face_recognition
 from scipy.spatial import distance as dist
@@ -160,10 +157,15 @@ def train_local_model():
         # Prepare training data: convert face encodings and names to one-hot labels
         X_train = np.array(encodings)
         
-        unique_names = list(set(names))
+        unique_names = list(dict.fromkeys(names))
+        if len(unique_names) > fl_model.num_classes:
+            raise ValueError(
+                f"Registered users ({len(unique_names)}) exceed model classes "
+                f"({fl_model.num_classes}). Increase FaceBlinkModel num_classes."
+            )
         name_to_idx = {name: idx for idx, name in enumerate(unique_names)}
         y_train = np.array([name_to_idx[name] for name in names])
-        y_train_onehot = np.eye(len(unique_names))[y_train]
+        y_train_onehot = np.eye(fl_model.num_classes)[y_train]
         
         batch_size = min(max(1, len(encodings) // 2), len(encodings))
         validation_split = 0.0 if len(X_train) < 5 else 0.2
@@ -527,45 +529,58 @@ def authentication():
                     face_locations = face_recognition.face_locations(rgb_small_frame)
                     face_encodings = face_recognition.face_encodings(rgb_small_frame, face_locations)
                     
-                    authenticated = False
-                    
                     for face_encoding in face_encodings:
-                        if model_trained and len(names) > 0:
+                        authenticated = False
+                        
+                        # Step 1: Calculate structural distance to all known faces
+                        # This is CRITICAL to prevent unregistered faces from authenticating
+                        # Softmax models will confidently misclassify unknown faces.
+                        face_distances = []
+                        best_distance = 1.0
+                        best_dist_idx = -1
+                        
+                        if len(encodings) > 0:
+                            face_distances = face_recognition.face_distance(encodings, face_encoding)
+                            best_dist_idx = np.argmin(face_distances)
+                            best_distance = face_distances[best_dist_idx]
+                        
+                        # Strict distance threshold to reject strangers (0.5 to 0.55 is standard)
+                        is_known = len(encodings) > 0 and best_distance <= 0.55
+                        
+                        if is_known and model_trained:
                             # Use trained FL model for prediction
                             predictions = fl_model.predict(face_encoding)
                             best_match_idx = np.argmax(predictions)
                             confidence = predictions[best_match_idx]
                             
-                            if confidence > 0.5 and best_match_idx < len(names):
-                                name = names[best_match_idx]
+                            # Verify the FL model is confident AND the face physically matches
+                            if confidence > 0.5:
+                                # We use the name from the distance match because the FL model's 
+                                # output indices (0, 1, 2) don't directly map to the 'names' array 
+                                # if there are multiple pictures per person or different registration orders.
+                                name = names[best_dist_idx]
                                 user = name
                                 text.insert(END, f"[Client {client_id}] ✓ Face Recognized As: {name}\n")
-                                text.insert(END, f"[Client {client_id}] Confidence: {confidence:.2%}\n")
-                                text.insert(END, f"[Client {client_id}] Method: Trained FL Model\n")
+                                text.insert(END, f"[Client {client_id}] Confidence: {confidence:.2%} (FL Model)\n")
+                                text.insert(END, f"[Client {client_id}] Distance: {best_distance:.4f}\n")
                                 text.update_idletasks()
                                 authenticated = True
                                 done = True
                                 break
                         
-                        if not authenticated and len(encodings) > 0:
-                            # Fallback: Euclidean distance method
-                            matches = face_recognition.compare_faces(encodings, face_encoding)
-                            face_distance = face_recognition.face_distance(encodings, face_encoding)
-                            best_match_index = np.argmin(face_distance)
-                            print(f"[Client {client_id}] Best match index: {best_match_index}")
-                            
-                            if best_match_index < len(matches) and matches[best_match_index]:
-                                name = names[best_match_index]
-                                user = name
-                                text.insert(END, f"[Client {client_id}] ✓ Face Recognized As: {name}\n")
-                                text.insert(END, f"[Client {client_id}] Distance: {face_distance[best_match_index]:.4f}\n")
-                                text.insert(END, f"[Client {client_id}] Method: Euclidean Distance (Fallback)\n")
-                                text.update_idletasks()
-                                done = True
-                                break
+                        if not authenticated and is_known:
+                            # Fallback: Euclidean distance method only (if FL model fails or not trained)
+                            name = names[best_dist_idx]
+                            user = name
+                            text.insert(END, f"[Client {client_id}] ✓ Face Recognized As: {name}\n")
+                            text.insert(END, f"[Client {client_id}] Distance: {best_distance:.4f}\n")
+                            text.insert(END, f"[Client {client_id}] Method: Euclidean Distance (Fallback)\n")
+                            text.update_idletasks()
+                            done = True
+                            break
                     
                     if not done:
-                        text.insert(END, f"[Client {client_id}] ✗ Face not recognized\n")
+                        text.insert(END, f"[Client {client_id}] ✗ Face not recognized or not registered\n")
                         text.update_idletasks()
                         break
                     
